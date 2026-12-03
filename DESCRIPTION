@@ -1,0 +1,31 @@
+Package: utmPL10k
+Title: Polish 10 x 10 km UTM/MGRS Grid Conversion and Mapping
+Version: 0.1.0
+Authors@R: 
+    person(
+      given = "Mikołaj",
+      family = "Latoszewski",
+      email = "twoj.email@example.com",
+      role = c("aut", "cre")
+    )
+Description: Converts WGS84 geographic coordinates to 10 x 10 km UTM/MGRS
+    grid cells covering Poland (UTM zones 33N, 34N, and 35N, latitude band U),
+    reconstructs exact cell boundaries and metric centroids, validates inputs,
+    and supports batch CSV processing and distribution mapping.
+License: MIT + file LICENSE
+Encoding: UTF-8
+Roxygen: list(markdown = TRUE)
+Depends:
+    R (>= 4.1.0)
+Imports:
+    readr (>= 2.0.0),
+    sf (>= 1.0-0)
+Suggests:
+    ggspatial,
+    ggplot2 (>= 3.4.0),
+    ragg,
+    terra (>= 1.7-0),
+    testthat (>= 3.0.0)
+Config/testthat/edition: 3
+Config/roxygen2/version: 8.1.1
+RoxygenNote: 7.3.3

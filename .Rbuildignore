@@ -1,0 +1,6 @@
+^.*\.Rproj$
+^\.Rproj\.user$
+^materialy_zewnetrzne$
+^utmPL10k_.*\.tar\.gz$
+^data-raw$
+^\.RDataTmp$
