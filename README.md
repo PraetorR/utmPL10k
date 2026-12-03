@@ -7,7 +7,7 @@
 
 ---
 
-## Polski (English bellow)
+## Polski
 
 Pakiet R do tworzenia map rozmieszczenia gatunków w Polsce w siatce **UTM 10×10 km** (z pogrubioną siatką **100×100 km**) w układzie **EPSG:2180 (ETRF2000-PL / CS92)**. Zawiera wbudowaną wygładzoną granicę Polski, przycięty podkład hipsometryczny oraz dwa przykładowe pliki danych (`GPS` i `UTM`).
 
@@ -18,18 +18,19 @@ Pakiet R do tworzenia map rozmieszczenia gatunków w Polsce w siatce **UTM 10×1
 # install.packages("devtools")
 devtools::install("sciezka/do/utmPL10k", upgrade = "never")
 
-# Z GitHuba (po opublikowaniu repozytorium)
-# devtools::install_github("PraetorR/utmPL10k")
+# Z GitHuba
+# install.packages("remotes")
+remotes::install_github("PraetorR/utmPL10k", upgrade = "never")
 ```
 
 ### Zasoby wbudowane w pakiet
 
 Katalog `inst/extdata/` zawiera gotowe pliki:
 
-* `granica_polski_2180.gpkg` – domyślna, wygładzona granica Polski (EPSG:2180),
-* `podklad_hipso_2180.tif` – domyślny podkład hipsometryczny dopasowany do granicy (EPSG:2180),
-* `Coleoptera_test_GPS.csv` – przykładowe dane ze współrzędnymi GPS (`lon`, `lat` w WGS84 / EPSG:4326),
-* `Coleoptera_test_UTM.csv` – przykładowe dane z 7-znakowymi kodami kwadratów UTM 10×10 km (`utm_10k`).
+- `granica_polski_2180.gpkg` – domyślna, wygładzona granica Polski (EPSG:2180),
+- `podklad_hipso_2180.tif` – domyślny podkład hipsometryczny dopasowany do granicy (EPSG:2180),
+- `Coleoptera_test_GPS.csv` – przykładowe dane ze współrzędnymi GPS (`lon`, `lat` w WGS84 / EPSG:4326),
+- `Coleoptera_test_UTM.csv` – przykładowe dane z 7-znakowymi kodami kwadratów UTM 10×10 km (`utm_10k`).
 
 ```r
 library(utmPL10k)
@@ -46,9 +47,10 @@ csv_utm <- system.file("extdata", "Coleoptera_test_UTM.csv", package = "utmPL10k
 #### 1. Mapa jednego gatunku z pliku GPS (`utm_map_csv`)
 
 Parametr `type` obsługuje trzy tryby wyświetlania:
-* `"centroids"` – punkty idealnie w środkach zajętych kwadratów 10×10 km (styl atlasowy),
-* `"points"` – surowe współrzędne GPS,
-* `"cells"` – wypełnione pełne kwadraty 10×10 km.
+
+- `"centroids"` – punkty idealnie w środkach zajętych kwadratów 10×10 km (styl atlasowy),
+- `"points"` – surowe współrzędne GPS,
+- `"cells"` – wypełnione pełne kwadraty 10×10 km.
 
 ```r
 library(utmPL10k)
@@ -66,7 +68,7 @@ res <- utm_map_csv(
   type          = "centroids",
   grid_10k      = TRUE,
   grid_100k     = TRUE,
-  scale_bar     = TRUE,   # FALSE ukrywa podzialke
+  scale_bar     = TRUE,   # FALSE ukrywa podziałkę
   show_crs_note = TRUE,   # FALSE ukrywa napis CRS
   output        = "Lucanus_cervus_UTM.png",
   overwrite     = TRUE
@@ -130,6 +132,11 @@ ggplot() +
   theme(plot.title = element_text(face = "bold.italic", hjust = 0.5, size = 14))
 ```
 
+### Uwagi techniczne
+
+- Domyślny układ współrzędnych (CRS) dla wszystkich warstw wyjściowych to **EPSG:2180** (ETRF2000-PL / CS92).
+- Kody kwadratów UTM 10×10 km dla Polski obejmują strefy **33U** oraz **34U** (format 7-znakowy, np. `34UCC93`).
+
 ---
 
 ## English
@@ -143,18 +150,19 @@ An R package for mapping species distributions in Poland on the **10×10 km UTM 
 # install.packages("devtools")
 devtools::install("path/to/utmPL10k", upgrade = "never")
 
-# From GitHub (once published)
-# devtools::install_github("PraetorR/utmPL10k")
+# From GitHub
+# install.packages("remotes")
+remotes::install_github("PraetorR/utmPL10k", upgrade = "never")
 ```
 
 ### Bundled Resources
 
 Files provided in `inst/extdata/`:
 
-* `granica_polski_2180.gpkg` – default smoothed boundary of Poland (EPSG:2180),
-* `podklad_hipso_2180.tif` – default hypsometric raster background clipped to the boundary (EPSG:2180),
-* `Coleoptera_test_GPS.csv` – example records with GPS coordinates (`lon`, `lat` in WGS84 / EPSG:4326),
-* `Coleoptera_test_UTM.csv` – example records with 7-character 10×10 km UTM codes (`utm_10k`).
+- `granica_polski_2180.gpkg` – default smoothed boundary of Poland (EPSG:2180),
+- `podklad_hipso_2180.tif` – default hypsometric raster background clipped to the boundary (EPSG:2180),
+- `Coleoptera_test_GPS.csv` – example records with GPS coordinates (`lon`, `lat` in WGS84 / EPSG:4326),
+- `Coleoptera_test_UTM.csv` – example records with 7-character 10×10 km UTM codes (`utm_10k`).
 
 ```r
 library(utmPL10k)
@@ -171,9 +179,10 @@ csv_utm <- system.file("extdata", "Coleoptera_test_UTM.csv", package = "utmPL10k
 #### 1. Single-species map from a GPS CSV (`utm_map_csv`)
 
 The `type` argument supports three display modes:
-* `"centroids"` – dots centered in occupied 10×10 km squares (atlas style),
-* `"points"` – exact GPS coordinates,
-* `"cells"` – filled 10×10 km grid squares.
+
+- `"centroids"` – dots centered in occupied 10×10 km squares (atlas style),
+- `"points"` – exact GPS coordinates,
+- `"cells"` – filled 10×10 km grid squares.
 
 ```r
 library(utmPL10k)
@@ -257,5 +266,5 @@ ggplot() +
 
 ### Technical Notes
 
-* Default output CRS across all layers is **EPSG:2180 (ETRF2000-PL / CS92)**.
-* 10×10 km UTM codes in Poland span zones **33U** and **34U** (7-character format, e.g., `34UCC93`).
+- Default output CRS across all layers is **EPSG:2180** (ETRF2000-PL / CS92).
+- 10×10 km UTM codes in Poland span zones **33U** and **34U** (7-character format, e.g., `34UCC93`).
