@@ -1,6 +1,17 @@
-# ---- Internal mapping helpers ------------------------------------------------
+# ---- Internal constants -------------------------------------------------------
 
 .utm_grid_cache <- new.env(parent = emptyenv())
+
+.map_style <- list(
+  grid_10k   = list(colour = "#1F2937", linewidth = 0.05, alpha = 0.16),
+  grid_100k  = list(colour = "#111827", linewidth = 0.28, alpha = 0.70),
+  boundary   = list(colour = "#111827", linewidth = 0.30),
+  outline    = "#111827",
+  cell_fill  = "#2C5F2D",
+  point_fill = "#C83228"
+)
+
+# ---- Internal generic helpers ------------------------------------------------
 
 .require_mapping_pkgs <- function(need_ggspatial = FALSE) {
   for (pkg in c("terra", "ggplot2")) {
@@ -13,53 +24,423 @@
   }
 }
 
+.crs_label <- function(x) {
+  crs <- sf::st_crs(x)
+  if (!is.na(crs$epsg)) paste0("EPSG:", crs$epsg) else as.character(crs$input)
+}
+
+.ensure_dir <- function(dir, create_dir = TRUE) {
+  if (dir.exists(dir)) {
+    return(invisible(TRUE))
+  }
+  if (!isTRUE(create_dir)) {
+    stop("Output directory does not exist: ", dir, ". Set `create_dir = TRUE` to create it.", call. = FALSE)
+  }
+  ok <- dir.create(dir, recursive = TRUE, showWarnings = FALSE)
+  if (!ok && !dir.exists(dir)) {
+    stop("Could not create output directory: ", dir, call. = FALSE)
+  }
+  invisible(TRUE)
+}
+
+# Write a report/log CSV; a failure here must never discard finished maps.
+.write_log <- function(x, path, create_dir = TRUE) {
+  if (is.null(path)) {
+    return(invisible(NULL))
+  }
+  tryCatch(
+    {
+      .ensure_dir(dirname(path), create_dir)
+      readr::write_csv(x, path)
+      invisible(path)
+    },
+    error = function(e) {
+      warning("Could not write log file '", path, "': ", conditionMessage(e), call. = FALSE)
+      invisible(NULL)
+    }
+  )
+}
+
+.sanitize_slug <- function(x) {
+  s <- gsub("[^A-Za-z0-9]+", "_", trimws(as.character(x)))
+  s <- gsub("^_+|_+$", "", s)
+  if (!nzchar(s)) "unknown" else s
+}
+
+.unique_slugs <- function(x) {
+  make.unique(vapply(as.character(x), .sanitize_slug, character(1), USE.NAMES = FALSE), sep = "_")
+}
+
+.build_caption <- function(source_note, show_crs_note, target_crs) {
+  parts <- character(0)
+  if (!is.null(source_note) && nzchar(source_note)) {
+    parts <- c(parts, source_note)
+  }
+  if (isTRUE(show_crs_note)) {
+    parts <- c(parts, paste0("CRS: ", .crs_label(target_crs)))
+  }
+  if (length(parts) > 0L) paste(parts, collapse = " | ") else NULL
+}
+
+# ---- Internal data helpers ---------------------------------------------------
+
+# Read a CSV through utm_from_csv() and make sure coordinate columns are numeric.
+.read_map_data <- function(file, lon, lat, boundary) {
+  res <- utm_from_csv(file = file, lon = lon, lat = lat, boundary = boundary)
+  df <- res$data
+  df[[lon]] <- suppressWarnings(as.numeric(df[[lon]]))
+  df[[lat]] <- suppressWarnings(as.numeric(df[[lat]]))
+  list(df = df, report = res$report)
+}
+
+.valid_records <- function(df, lon, lat) {
+  ok <- !is.na(df$cell_id) & !is.na(df$utm_zone) &
+    is.finite(df[[lon]]) & is.finite(df[[lat]])
+  df[ok, , drop = FALSE]
+}
+
+# Convert the category column to a factor once, so that levels (and therefore
+# colours) are consistent between points, cells and centroids.
+.prep_category <- function(df, category_col) {
+  if (is.null(category_col)) {
+    return(df)
+  }
+  x <- df[[category_col]]
+  if (!is.factor(x)) {
+    x <- factor(x, levels = sort(unique(x)))
+  }
+  df[[category_col]] <- x
+  df
+}
+
+# Point layer (WGS84 -> target_crs) and occupied-cell layer for the valid records.
+.prepare_layers <- function(valid_df, lon, lat, category_col, target_crs) {
+  pts_sf <- sf::st_as_sf(valid_df, coords = c(lon, lat), crs = 4326, remove = FALSE)
+  pts_sf <- sf::st_transform(pts_sf, target_crs)
+
+  cells_sf <- utm_centroid(unique(valid_df$cell_id), return_sf = TRUE, target_crs = target_crs)
+  cells_sf <- cells_sf[cells_sf$valid, , drop = FALSE]
+
+  if (!is.null(category_col)) {
+    cell_cat <- stats::aggregate(
+      valid_df[[category_col]],
+      by = list(cell_id = valid_df$cell_id),
+      FUN = function(x) names(sort(table(x), decreasing = TRUE))[1]
+    )
+    names(cell_cat)[2] <- category_col
+    cell_cat[[category_col]] <- factor(
+      cell_cat[[category_col]],
+      levels = levels(valid_df[[category_col]])
+    )
+    cells_sf <- merge(cells_sf, cell_cat, by = "cell_id", all.x = TRUE)
+  }
+
+  list(pts_sf = pts_sf, cells_sf = cells_sf)
+}
+
+.resolve_background <- function(background, target_crs) {
+  if (is.null(background)) {
+    return(NULL)
+  }
+  if (inherits(background, "utm_background")) {
+    if (!isTRUE(sf::st_crs(background$crs) == sf::st_crs(target_crs))) {
+      stop(
+        "The supplied `utm_background` is in a different CRS than `target_crs` (",
+        .crs_label(target_crs), "). Prepare it again with a matching `target_crs`.",
+        call. = FALSE
+      )
+    }
+    return(background)
+  }
+  utm_prepare_background(background, target_crs = target_crs)
+}
+
+.resolve_boundary_for_map <- function(boundary, target_crs) {
+  bnd <- .resolve_boundary(boundary)
+  if (!is.null(bnd)) {
+    bnd <- sf::st_transform(bnd, target_crs)
+  }
+  bnd
+}
+
+# A single-band elevation raster uses the `fill` scale, so it cannot be combined
+# with a category mapped to `fill` (cells / centroids).
+.check_fill_conflict <- function(bg_obj, type, category_col) {
+  if (!is.null(bg_obj) &&
+      identical(bg_obj$mode, "elevation") &&
+      !is.null(category_col) &&
+      type %in% c("cells", "centroids")) {
+    stop(
+      "`category_col` with type = '", type, "' cannot be combined with a single-band ",
+      "elevation background (both need the `fill` scale). Use an RGB background ",
+      "or type = \"points\".",
+      call. = FALSE
+    )
+  }
+}
+
+# 10 km and 100 km grids clipped to the boundary, cached per boundary + CRS.
 .get_grids_for_map <- function(bnd_geom, target_crs = 2180) {
   bnd_use <- if (!is.null(bnd_geom)) {
     sf::st_transform(bnd_geom, target_crs)
   } else {
     utm_read_boundary(target_crs = target_crs)
   }
+  bnd_use <- sf::st_make_valid(bnd_use)
 
-  bb_key <- paste(round(as.numeric(sf::st_bbox(bnd_use)), 1), collapse = "_")
-  crs_key <- as.character(sf::st_crs(target_crs)$epsg)
-  cache_key <- paste0(crs_key, "_", nrow(bnd_use), "_", bb_key)
+  cache_key <- paste(
+    as.character(sf::st_crs(target_crs)$input),
+    length(sf::st_geometry(bnd_use)),
+    paste(round(as.numeric(sf::st_bbox(bnd_use)), 1), collapse = "_"),
+    round(sum(as.numeric(sf::st_area(bnd_use)))),
+    sep = "|"
+  )
 
   if (exists(cache_key, envir = .utm_grid_cache, inherits = FALSE)) {
     return(get(cache_key, envir = .utm_grid_cache, inherits = FALSE))
   }
 
   g10 <- utm_grid(boundary = bnd_use, clip = TRUE, target_crs = target_crs)
-  if (nrow(g10) == 0L) {
-    res <- list(grid_10k = g10, grid_100k = g10)
-    assign(cache_key, res, envir = .utm_grid_cache)
-    return(res)
-  }
-
-  grp <- if ("utm_zone" %in% names(g10)) {
-    paste0(g10$utm_zone, "_", g10$grid_100k)
-  } else {
-    as.character(g10$grid_100k)
-  }
-
-  parts <- split(sf::st_geometry(g10), grp)
-  geoms <- do.call(
-    c,
-    lapply(parts, function(g) sf::st_make_valid(sf::st_union(g)))
+  g100 <- utm_grid_100k(
+    grid_10k = g10,
+    boundary = bnd_use,
+    clip = TRUE,
+    target_crs = target_crs
   )
-
-  first_idx <- match(names(parts), grp)
-  g100 <- sf::st_sf(
-    grid_100k = g10$grid_100k[first_idx],
-    utm_zone = if ("utm_zone" %in% names(g10)) g10$utm_zone[first_idx] else NA_character_,
-    geometry = geoms
-  )
-
-  bnd_u <- sf::st_union(sf::st_make_valid(bnd_use))
-  g100 <- suppressWarnings(sf::st_intersection(g100, bnd_u))
 
   res <- list(grid_10k = g10, grid_100k = g100)
   assign(cache_key, res, envir = .utm_grid_cache)
   res
+}
+
+# ---- Internal plotting helpers -----------------------------------------------
+
+.map_theme <- function() {
+  ggplot2::theme_minimal(base_size = 11) +
+    ggplot2::theme(
+      panel.grid = ggplot2::element_blank(),
+      plot.title = ggplot2::element_text(
+        face = "bold.italic",
+        hjust = 0.5,
+        size = 14,
+        margin = ggplot2::margin(t = 2, b = 14, unit = "pt")
+      ),
+      plot.caption = ggplot2::element_text(
+        size = 8,
+        colour = "#4B5563",
+        margin = ggplot2::margin(t = 10, b = 2, unit = "pt")
+      ),
+      plot.margin = ggplot2::margin(t = 12, r = 12, b = 12, l = 12, unit = "mm")
+    )
+}
+
+.background_layer <- function(bg_obj) {
+  if (identical(bg_obj$mode, "rgb")) {
+    return(list(ggplot2::annotation_raster(
+      bg_obj$raster_rgb,
+      xmin = bg_obj$bbox[["xmin"]],
+      xmax = bg_obj$bbox[["xmax"]],
+      ymin = bg_obj$bbox[["ymin"]],
+      ymax = bg_obj$bbox[["ymax"]],
+      interpolate = TRUE
+    )))
+  }
+  list(
+    ggplot2::geom_raster(
+      data = bg_obj$elev_df,
+      ggplot2::aes(x = .data$x, y = .data$y, fill = .data$elevation)
+    ),
+    ggplot2::scale_fill_viridis_c(option = "G", name = "Elevation (m)")
+  )
+}
+
+.data_layers <- function(type, pts_sf, cells_sf, category_col = NULL) {
+  st <- .map_style
+  has_cat <- !is.null(category_col)
+
+  if (type == "cells") {
+    if (has_cat) {
+      return(list(
+        ggplot2::geom_sf(
+          data = cells_sf,
+          ggplot2::aes(fill = .data[[category_col]]),
+          colour = st$outline, alpha = 0.65, linewidth = 0.35
+        ),
+        ggplot2::scale_fill_discrete(drop = FALSE)
+      ))
+    }
+    return(list(ggplot2::geom_sf(
+      data = cells_sf,
+      fill = st$cell_fill, colour = st$outline, alpha = 0.55, linewidth = 0.35
+    )))
+  }
+
+  if (type == "centroids") {
+    cent_sf <- suppressWarnings(sf::st_centroid(cells_sf))
+    if (has_cat) {
+      return(list(
+        ggplot2::geom_sf(
+          data = cent_sf,
+          ggplot2::aes(fill = .data[[category_col]]),
+          colour = st$outline, shape = 21, size = 2.4, stroke = 0.45
+        ),
+        ggplot2::scale_fill_discrete(drop = FALSE)
+      ))
+    }
+    return(list(ggplot2::geom_sf(
+      data = cent_sf,
+      colour = st$outline, fill = st$point_fill, shape = 21, size = 2.4, stroke = 0.45
+    )))
+  }
+
+  # type == "points"
+  if (has_cat) {
+    return(list(
+      ggplot2::geom_sf(
+        data = pts_sf,
+        ggplot2::aes(colour = .data[[category_col]]),
+        size = 2.2, alpha = 0.9
+      ),
+      ggplot2::scale_colour_discrete(drop = FALSE)
+    ))
+  }
+  list(ggplot2::geom_sf(
+    data = pts_sf,
+    colour = st$outline, fill = st$point_fill, shape = 21, size = 2.3, stroke = 0.45
+  ))
+}
+
+# "common": one shared extent (boundary + background + grid + padding), so that
+# maps of different species are directly comparable.
+# "species": extent fitted to the species' own records + `pad_m`.
+.apply_map_extent <- function(p,
+                              bg_obj,
+                              bnd_geom,
+                              grids,
+                              pts_sf,
+                              cells_sf,
+                              target_crs,
+                              extent_mode = c("common", "species"),
+                              pad_m = 50000,
+                              common_pad_m = 15000) {
+  extent_mode <- match.arg(extent_mode)
+  crs <- sf::st_crs(target_crs)
+
+  if (extent_mode == "common") {
+    boxes <- list()
+    if (!is.null(bnd_geom)) {
+      boxes <- c(boxes, list(as.numeric(sf::st_bbox(bnd_geom))))
+    }
+    if (!is.null(bg_obj)) {
+      boxes <- c(boxes, list(unname(bg_obj$bbox[c("xmin", "ymin", "xmax", "ymax")])))
+    }
+    if (!is.null(grids) && nrow(grids$grid_10k) > 0L) {
+      boxes <- c(boxes, list(as.numeric(sf::st_bbox(grids$grid_10k))))
+    }
+
+    if (length(boxes) > 0L) {
+      m <- do.call(rbind, boxes)
+      bb <- c(min(m[, 1]), min(m[, 2]), max(m[, 3]), max(m[, 4]))
+      return(p + ggplot2::coord_sf(
+        crs = crs,
+        datum = NA,
+        expand = FALSE,
+        xlim = c(bb[1] - common_pad_m, bb[3] + common_pad_m),
+        ylim = c(bb[2] - common_pad_m, bb[4] + common_pad_m)
+      ))
+    }
+  }
+
+  # Species-fitted extent (also the fallback when nothing defines a common one)
+  src_obj <- if (nrow(pts_sf) > 0L) pts_sf else cells_sf
+  bb <- as.numeric(sf::st_bbox(src_obj))
+  if (length(bb) == 4L && all(is.finite(bb))) {
+    p + ggplot2::coord_sf(
+      crs = crs,
+      datum = NA,
+      expand = FALSE,
+      xlim = c(bb[1] - pad_m, bb[3] + pad_m),
+      ylim = c(bb[2] - pad_m, bb[4] + pad_m)
+    )
+  } else {
+    p + ggplot2::coord_sf(crs = crs, datum = NA)
+  }
+}
+
+# The single place where a distribution map is assembled.
+.build_map_plot <- function(bg_obj,
+                            grids,
+                            bnd_geom,
+                            pts_sf,
+                            cells_sf,
+                            type,
+                            category_col,
+                            grid_10k,
+                            grid_100k,
+                            scale_bar,
+                            north_arrow,
+                            title,
+                            caption,
+                            target_crs,
+                            extent_mode,
+                            pad_m,
+                            common_pad_m) {
+  st <- .map_style
+  p <- ggplot2::ggplot()
+
+  if (!is.null(bg_obj)) {
+    p <- p + .background_layer(bg_obj)
+  }
+
+  if (!is.null(grids)) {
+    if (isTRUE(grid_10k) && nrow(grids$grid_10k) > 0L) {
+      p <- p + ggplot2::geom_sf(
+        data = grids$grid_10k, fill = NA,
+        colour = st$grid_10k$colour, linewidth = st$grid_10k$linewidth, alpha = st$grid_10k$alpha
+      )
+    }
+    if (isTRUE(grid_100k) && nrow(grids$grid_100k) > 0L) {
+      p <- p + ggplot2::geom_sf(
+        data = grids$grid_100k, fill = NA,
+        colour = st$grid_100k$colour, linewidth = st$grid_100k$linewidth, alpha = st$grid_100k$alpha
+      )
+    }
+  }
+
+  if (!is.null(bnd_geom)) {
+    p <- p + ggplot2::geom_sf(
+      data = bnd_geom, fill = NA,
+      colour = st$boundary$colour, linewidth = st$boundary$linewidth
+    )
+  }
+
+  p <- p + .data_layers(type, pts_sf, cells_sf, category_col)
+
+  if (isTRUE(scale_bar)) {
+    p <- p + ggspatial::annotation_scale(location = "bl", width_hint = 0.2, text_cex = 0.75)
+  }
+  if (isTRUE(north_arrow)) {
+    p <- p + ggspatial::annotation_north_arrow(
+      location = "tr",
+      which_north = "true",
+      style = ggspatial::north_arrow_fancy_orienteering
+    )
+  }
+
+  .apply_map_extent(
+    p = p,
+    bg_obj = bg_obj,
+    bnd_geom = bnd_geom,
+    grids = grids,
+    pts_sf = pts_sf,
+    cells_sf = cells_sf,
+    target_crs = target_crs,
+    extent_mode = extent_mode,
+    pad_m = pad_m,
+    common_pad_m = common_pad_m
+  ) +
+    ggplot2::labs(title = title, caption = caption, x = NULL, y = NULL) +
+    .map_theme()
 }
 
 .save_map_plot <- function(plot_obj,
@@ -86,61 +467,50 @@
     return(NULL)
   }
 
-  out_dir <- dirname(target_path)
-  if (!dir.exists(out_dir)) {
-    if (isTRUE(create_dir)) {
-      dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
-    } else {
-      stop("Output directory does not exist: ", out_dir, ". Set `create_dir = TRUE` to create it.", call. = FALSE)
-    }
-  }
-
-  if (file.exists(target_path) && !isTRUE(overwrite)) {
-    stop("Output map file already exists: ", target_path, ". Set `overwrite = TRUE` to replace it.", call. = FALSE)
-  }
-
   ext <- tolower(tools::file_ext(target_path))
   if (!ext %in% c("png", "pdf")) {
     stop("Unsupported output format '.", ext, "'. Please use '.png' or '.pdf'.", call. = FALSE)
   }
+  if (file.exists(target_path) && !isTRUE(overwrite)) {
+    stop("Output map file already exists: ", target_path, ". Set `overwrite = TRUE` to replace it.", call. = FALSE)
+  }
+  .ensure_dir(dirname(target_path), create_dir)
 
+  args <- list(
+    filename = target_path,
+    plot = plot_obj,
+    width = width_cm,
+    height = height_cm,
+    units = "cm",
+    bg = "white"
+  )
   if (ext == "png") {
-    use_ragg <- requireNamespace("ragg", quietly = TRUE)
-    if (use_ragg) {
-      ggplot2::ggsave(
-        filename = target_path,
-        plot = plot_obj,
-        width = width_cm,
-        height = height_cm,
-        units = "cm",
-        dpi = dpi,
-        bg = "white",
-        device = ragg::agg_png
-      )
-    } else {
-      ggplot2::ggsave(
-        filename = target_path,
-        plot = plot_obj,
-        width = width_cm,
-        height = height_cm,
-        units = "cm",
-        dpi = dpi,
-        bg = "white"
-      )
+    args$dpi <- dpi
+    if (requireNamespace("ragg", quietly = TRUE)) {
+      args$device <- ragg::agg_png
     }
   } else {
-    ggplot2::ggsave(
-      filename = target_path,
-      plot = plot_obj,
-      width = width_cm,
-      height = height_cm,
-      units = "cm",
-      bg = "white",
-      device = grDevices::cairo_pdf
-    )
+    args$device <- grDevices::cairo_pdf
   }
+  do.call(ggplot2::ggsave, args)
 
   target_path
+}
+
+.resize_raster <- function(r, max_width_px) {
+  nr <- max(1L, as.integer(round(terra::nrow(r) * max_width_px / terra::ncol(r))))
+  tmpl <- terra::rast(
+    terra::ext(r),
+    ncols = as.integer(round(max_width_px)),
+    nrows = nr,
+    crs = terra::crs(r)
+  )
+  terra::resample(r, tmpl, method = "bilinear")
+}
+
+.raster_bbox <- function(r) {
+  e <- unname(as.vector(terra::ext(r)))
+  c(xmin = e[1], ymin = e[3], xmax = e[2], ymax = e[4])
 }
 
 # ---- Public Background & Mapping API -----------------------------------------
@@ -153,11 +523,12 @@
 #' representation suitable for generating many maps without re-reading disk.
 #'
 #' Supports both multi-band RGB/RGBA rasters (e.g., exported from QGIS) and
-#' single-band numeric elevation rasters.
+#' single-band numeric elevation rasters. For rasters with exactly two bands only
+#' the first band is used (with a warning).
 #'
 #' @param path Path to a local GeoTIFF file (e.g., `"PODKLAD_HIPSO_2180.tif"`).
 #' @param target_crs EPSG code or `crs` object for the map background. Defaults
-#'   to `2180`.
+#'   to `2180`. The raster must already be in this CRS.
 #' @param bbox Optional numeric vector `c(xmin, ymin, xmax, ymax)` in
 #'   `target_crs` used to crop the working copy.
 #' @param max_width_px Optional maximum raster width in pixels for the working
@@ -180,6 +551,11 @@ utm_prepare_background <- function(path,
   if (!file.exists(path)) {
     stop("Background GeoTIFF file not found: ", path, call. = FALSE)
   }
+  if (!is.null(max_width_px) &&
+      (!is.numeric(max_width_px) || length(max_width_px) != 1L ||
+       !is.finite(max_width_px) || max_width_px <= 0)) {
+    stop("`max_width_px` must be NULL or a single positive number.", call. = FALSE)
+  }
 
   r <- terra::rast(path)
   if (terra::ncell(r) == 0L || terra::nlyr(r) < 1L) {
@@ -194,7 +570,7 @@ utm_prepare_background <- function(path,
   target_wkt <- sf::st_crs(target_crs)$wkt
   if (!isTRUE(terra::same.crs(r, target_wkt))) {
     stop(
-      "Background GeoTIFF CRS does not match target CRS (EPSG:", target_crs, "). ",
+      "Background GeoTIFF CRS does not match target CRS (", .crs_label(target_crs), "). ",
       "Reproject the raster first or pass a matching `target_crs`.",
       call. = FALSE
     )
@@ -209,85 +585,66 @@ utm_prepare_background <- function(path,
 
   nl <- terra::nlyr(r)
   res_vals <- terra::res(r)
+  needs_resize <- function(x) !is.null(max_width_px) && terra::ncol(x) > max_width_px
 
+  # ---- RGB / RGBA raster
   if (nl >= 3L) {
-    if (nl >= 4L) {
+    rgb_r <- if (nl >= 4L) {
       alpha <- terra::clamp(r[[4]] / 255, 0, 1)
-      rgb_r <- terra::clamp(round(r[[1:3]] * alpha + 255 * (1 - alpha)), 0, 255)
+      terra::clamp(round(r[[1:3]] * alpha + 255 * (1 - alpha)), 0, 255)
     } else {
-      rgb_r <- terra::clamp(round(r[[1:3]]), 0, 255)
+      terra::clamp(round(r[[1:3]]), 0, 255)
     }
     rgb_r <- terra::ifel(is.na(rgb_r), 255, rgb_r)
 
-    if (!is.null(max_width_px) && is.numeric(max_width_px) && max_width_px > 0 && terra::ncol(rgb_r) > max_width_px) {
-      scale_f <- max_width_px / terra::ncol(rgb_r)
-      tmpl <- terra::rast(
-        terra::ext(rgb_r),
-        ncols = as.integer(round(max_width_px)),
-        nrows = max(1L, as.integer(round(terra::nrow(rgb_r) * scale_f))),
-        crs = terra::crs(rgb_r)
-      )
-      rgb_r <- terra::resample(rgb_r, tmpl, method = "bilinear")
+    if (needs_resize(rgb_r)) {
+      rgb_r <- .resize_raster(rgb_r, max_width_px)
       rgb_r <- terra::ifel(is.na(rgb_r), 255, terra::clamp(round(rgb_r), 0, 255))
     }
 
-    nr <- terra::nrow(rgb_r)
-    nc <- terra::ncol(rgb_r)
-
-    r_v <- terra::values(rgb_r[[1]], mat = FALSE)
-    g_v <- terra::values(rgb_r[[2]], mat = FALSE)
-    b_v <- terra::values(rgb_r[[3]], mat = FALSE)
-
     hex_v <- grDevices::rgb(
-      red = r_v,
-      green = g_v,
-      blue = b_v,
+      red = terra::values(rgb_r[[1]], mat = FALSE),
+      green = terra::values(rgb_r[[2]], mat = FALSE),
+      blue = terra::values(rgb_r[[3]], mat = FALSE),
       maxColorValue = 255
     )
-    hex_m <- matrix(hex_v, nrow = nr, ncol = nc, byrow = TRUE)
-
-    ext_vec <- unname(as.vector(terra::ext(rgb_r)))
-    rast_img <- grDevices::as.raster(hex_m)
+    hex_m <- matrix(hex_v, nrow = terra::nrow(rgb_r), ncol = terra::ncol(rgb_r), byrow = TRUE)
 
     out <- list(
       source_file = path,
       crs = sf::st_crs(target_crs),
-      bbox = c(xmin = ext_vec[1], ymin = ext_vec[3], xmax = ext_vec[2], ymax = ext_vec[4]),
+      bbox = .raster_bbox(rgb_r),
       resolution = res_vals,
       n_layers = nl,
       mode = "rgb",
-      raster_rgb = rast_img,
+      raster_rgb = grDevices::as.raster(hex_m),
       elev_df = NULL
     )
     class(out) <- "utm_background"
     return(out)
   }
 
-  # Single-band hypsometric raster (elevation values)
+  # ---- Single-band hypsometric raster (elevation values)
+  if (nl == 2L) {
+    warning("Background GeoTIFF has 2 bands; only the first band is used.", call. = FALSE)
+  }
+
   vals <- terra::values(r[[1]], mat = FALSE)
-  if (all(is.na(vals) | !is.finite(vals))) {
+  if (!any(is.finite(vals))) {
     stop("Single-band elevation GeoTIFF contains only NA or non-finite values: ", path, call. = FALSE)
   }
 
-  if (!is.null(max_width_px) && is.numeric(max_width_px) && max_width_px > 0 && terra::ncol(r) > max_width_px) {
-    scale_f <- max_width_px / terra::ncol(r)
-    tmpl <- terra::rast(
-      terra::ext(r),
-      ncols = as.integer(round(max_width_px)),
-      nrows = max(1L, as.integer(round(terra::nrow(r) * scale_f))),
-      crs = terra::crs(r)
-    )
-    r <- terra::resample(r, tmpl, method = "bilinear")
+  if (needs_resize(r)) {
+    r <- .resize_raster(r, max_width_px)
   }
 
-  ext_vec <- unname(as.vector(terra::ext(r)))
   df_xy <- terra::as.data.frame(r[[1]], xy = TRUE, na.rm = TRUE)
   names(df_xy) <- c("x", "y", "elevation")
 
   out <- list(
     source_file = path,
     crs = sf::st_crs(target_crs),
-    bbox = c(xmin = ext_vec[1], ymin = ext_vec[3], xmax = ext_vec[2], ymax = ext_vec[4]),
+    bbox = .raster_bbox(r),
     resolution = res_vals,
     n_layers = nl,
     mode = "elevation",
@@ -306,23 +663,32 @@ utm_prepare_background <- function(path,
 #' (`type = "cells"`), or a cell-centroid dot map (`type = "centroids"`) over
 #' a local hypsometric GeoTIFF background.
 #'
+#' The map extent is shared and fixed: it covers the boundary, the background
+#' raster and the UTM grid (plus `common_pad_m`). Records outside this extent are
+#' not drawn; when `boundary` is supplied their number is reported in
+#' `report$outside_poland_rows`.
+#'
 #' @param file Path to the input CSV file.
 #' @param background Optional path to a local GeoTIFF file or an object
 #'   created by [utm_prepare_background()]. If `NULL`, no raster background is
 #'   drawn.
 #' @param lon Name of longitude column (WGS84, decimal degrees).
 #' @param lat Name of latitude column (WGS84, decimal degrees).
-#' @param species_col Optional column name with species names (used for default
-#'   title/caption or filtering via `species`).
+#' @param species_col Optional column name with species names. Required when
+#'   `species` is used.
 #' @param category_col Optional column name used to color points/cells by
-#'   category (e.g., data source or habitat).
-#' @param species Optional character string to filter records to a single species
-#'   from `species_col`.
+#'   category (e.g., data source or habitat). With `type = "cells"` or
+#'   `"centroids"` a cell takes its most frequent category. Cannot be combined
+#'   with a single-band elevation background for those two types.
+#' @param species Optional character vector of species names (matched in
+#'   `species_col`, ignoring surrounding whitespace) to which the records are
+#'   filtered. If a single name is given it is also the default title.
 #' @param type Map display type: `"points"` (default, exact coordinates),
 #'   `"cells"` (occupied full 10 x 10 km squares), or `"centroids"` (dots
 #'   centered in occupied 10 x 10 km squares).
 #' @param boundary Optional `sf`/`sfc` polygon or local vector file for Poland
-#'   outline.
+#'   outline. When `NULL`, no outline is drawn and the bundled boundary is used
+#'   only to build the grid.
 #' @param grid_10k Logical. Draw 10 x 10 km UTM grid lines? Default is `TRUE`.
 #' @param grid_100k Logical. Draw bold 100 x 100 km UTM grid lines? Default is
 #'   `TRUE`.
@@ -332,22 +698,22 @@ utm_prepare_background <- function(path,
 #' @param north_arrow Logical. Draw a north arrow? Default is `FALSE`.
 #' @param title Optional map title.
 #' @param source_note Optional source caption text.
-#' @param show_crs_note Logical. Include CRS caption (`EPSG:2180`)? Default is
-#'   `TRUE`.
+#' @param show_crs_note Logical. Include CRS caption (e.g. `EPSG:2180`)? Default
+#'   is `TRUE`.
 #' @param target_crs EPSG code or `crs` object for the map. Defaults to `2180`.
 #' @param output Optional output file path (`.png` or `.pdf`).
 #' @param output_dir Optional output directory when `filename` is supplied.
 #' @param filename Optional output filename when `output` is `NULL`.
 #' @param width_cm Map width in centimeters. Default is `20`.
-#' @param height_cm Map height in centimeters (`NULL` computes aspect-matched
-#'   height).
+#' @param height_cm Map height in centimeters. `NULL` (default) uses
+#'   `1.05 * width_cm`.
 #' @param dpi Resolution in DPI for PNG export. Default is `300`.
 #' @param create_dir Logical. Create output directory if missing? Default `TRUE`.
 #' @param overwrite Logical. Overwrite existing output map file? Default `FALSE`.
 #'
 #' @return A list with elements `plot` (`ggplot` object), `data` (processed
-#'   `data.frame` with UTM columns), `report` (validation/mapping summary), and
-#'   `saved_file` (path or `NULL`).
+#'   `data.frame` with UTM columns; after filtering by `species`), `report`
+#'   (validation/mapping summary) and `saved_file` (path or `NULL`).
 #' @export
 utm_map_csv <- function(file,
                         background = NULL,
@@ -378,223 +744,69 @@ utm_map_csv <- function(file,
   .require_mapping_pkgs(need_ggspatial = isTRUE(scale_bar) || isTRUE(north_arrow))
   type <- match.arg(type)
 
-  res_csv <- utm_from_csv(file = file, lon = lon, lat = lat, boundary = boundary)
-  df <- res_csv$data
-
-  if (!is.null(species_col)) {
-    if (!species_col %in% names(df)) {
-      stop("Species column not found in CSV: '", species_col, "'.", call. = FALSE)
-    }
-    if (!is.null(species)) {
-      df <- df[!is.na(df[[species_col]]) & df[[species_col]] == species, , drop = FALSE]
-    }
+  if (!is.null(species) && is.null(species_col)) {
+    stop("`species` requires `species_col` (the column holding species names).", call. = FALSE)
   }
 
+  dat <- .read_map_data(file, lon, lat, boundary)
+  df <- dat$df
+
+  if (!is.null(species_col) && !species_col %in% names(df)) {
+    stop("Species column not found in CSV: '", species_col, "'.", call. = FALSE)
+  }
   if (!is.null(category_col) && !category_col %in% names(df)) {
     stop("Category column not found in CSV: '", category_col, "'.", call. = FALSE)
   }
 
-  valid_mask <- !is.na(df$cell_id) & !is.na(df$utm_zone) & is.finite(df[[lon]]) & is.finite(df[[lat]])
-  valid_df <- df[valid_mask, , drop = FALSE]
+  if (!is.null(species)) {
+    keep <- trimws(as.character(df[[species_col]])) %in% trimws(as.character(species))
+    df <- df[keep, , drop = FALSE]
+    if (nrow(df) == 0L) {
+      stop("No records found for species: ", paste(species, collapse = ", "), call. = FALSE)
+    }
+  }
 
+  valid_df <- .valid_records(df, lon, lat)
   if (nrow(valid_df) == 0L) {
     stop("No valid georeferenced records remaining to plot after validation/filtering.", call. = FALSE)
   }
+  valid_df <- .prep_category(valid_df, category_col)
 
-  bg_obj <- NULL
-  if (!is.null(background)) {
-    bg_obj <- if (inherits(background, "utm_background")) {
-      background
-    } else {
-      utm_prepare_background(background, target_crs = target_crs)
-    }
-  }
+  bg_obj <- .resolve_background(background, target_crs)
+  .check_fill_conflict(bg_obj, type, category_col)
 
-  pts_sf <- sf::st_as_sf(
-    valid_df,
-    coords = c(lon, lat),
-    crs = 4326,
-    remove = FALSE
-  )
-  pts_sf <- sf::st_transform(pts_sf, target_crs)
-
-  cells_sf <- utm_centroid(unique(valid_df$cell_id), return_sf = TRUE, target_crs = target_crs)
-  cells_sf <- cells_sf[cells_sf$valid, , drop = FALSE]
-
-  if (!is.null(category_col)) {
-    cell_cat <- stats::aggregate(
-      valid_df[[category_col]],
-      by = list(cell_id = valid_df$cell_id),
-      FUN = function(x) names(sort(table(x), decreasing = TRUE))[1]
-    )
-    names(cell_cat)[2] <- category_col
-    cells_sf <- merge(cells_sf, cell_cat, by = "cell_id", all.x = TRUE)
-  }
-
-  p <- ggplot2::ggplot()
-
-  if (!is.null(bg_obj)) {
-    if (identical(bg_obj$mode, "rgb")) {
-      p <- p + ggplot2::annotation_raster(
-        bg_obj$raster_rgb,
-        xmin = bg_obj$bbox["xmin"],
-        xmax = bg_obj$bbox["xmax"],
-        ymin = bg_obj$bbox["ymin"],
-        ymax = bg_obj$bbox["ymax"],
-        interpolate = TRUE
-      )
-    } else {
-      p <- p + ggplot2::geom_raster(
-        data = bg_obj$elev_df,
-        ggplot2::aes(x = .data$x, y = .data$y, fill = .data$elevation)
-      ) +
-        ggplot2::scale_fill_viridis_c(option = "G", name = "Elevation (m)")
-    }
-  }
-
-  bnd_geom <- .resolve_boundary(boundary)
-  if (!is.null(bnd_geom)) {
-    bnd_geom <- sf::st_transform(bnd_geom, target_crs)
-  }
-
-  if (isTRUE(grid_10k) || isTRUE(grid_100k)) {
-    grids <- .get_grids_for_map(bnd_geom = bnd_geom, target_crs = target_crs)
-    if (isTRUE(grid_10k) && nrow(grids$grid_10k) > 0L) {
-      p <- p + ggplot2::geom_sf(
-        data = grids$grid_10k,
-        fill = NA,
-        colour = "#1F2937",
-        linewidth = 0.05,
-        alpha = 0.16
-      )
-    }
-    if (isTRUE(grid_100k) && nrow(grids$grid_100k) > 0L) {
-      p <- p + ggplot2::geom_sf(
-        data = grids$grid_100k,
-        fill = NA,
-        colour = "#111827",
-        linewidth = 0.28,
-        alpha = 0.70
-      )
-    }
-  }
-
-  if (!is.null(bnd_geom)) {
-    p <- p + ggplot2::geom_sf(
-      data = bnd_geom,
-      fill = NA,
-      colour = "#111827",
-      linewidth = 0.30
-    )
-  }
-
-  if (type == "cells") {
-    if (!is.null(category_col)) {
-      p <- p + ggplot2::geom_sf(
-        data = cells_sf,
-        ggplot2::aes(fill = .data[[category_col]]),
-        colour = "#111827",
-        alpha = 0.65,
-        linewidth = 0.35
-      )
-    } else {
-      p <- p + ggplot2::geom_sf(
-        data = cells_sf,
-        fill = "#2C5F2D",
-        colour = "#111827",
-        alpha = 0.55,
-        linewidth = 0.35
-      )
-    }
-  } else if (type == "centroids") {
-    cent_pts_sf <- suppressWarnings(sf::st_centroid(cells_sf))
-    if (!is.null(category_col)) {
-      p <- p + ggplot2::geom_sf(
-        data = cent_pts_sf,
-        ggplot2::aes(fill = .data[[category_col]]),
-        colour = "#111827",
-        shape = 21,
-        size = 2.4,
-        stroke = 0.45
-      )
-    } else {
-      p <- p + ggplot2::geom_sf(
-        data = cent_pts_sf,
-        colour = "#111827",
-        fill = "#C83228",
-        shape = 21,
-        size = 2.4,
-        stroke = 0.45
-      )
-    }
+  layers <- .prepare_layers(valid_df, lon, lat, category_col, target_crs)
+  bnd_geom <- .resolve_boundary_for_map(boundary, target_crs)
+  grids <- if (isTRUE(grid_10k) || isTRUE(grid_100k)) {
+    .get_grids_for_map(bnd_geom = bnd_geom, target_crs = target_crs)
   } else {
-    if (!is.null(category_col)) {
-      p <- p + ggplot2::geom_sf(
-        data = pts_sf,
-        ggplot2::aes(colour = .data[[category_col]]),
-        size = 2.2,
-        alpha = 0.9
-      )
-    } else {
-      p <- p + ggplot2::geom_sf(
-        data = pts_sf,
-        colour = "#111827",
-        fill = "#C83228",
-        shape = 21,
-        size = 2.3,
-        stroke = 0.45
-      )
-    }
-  }
-
-  if (isTRUE(scale_bar)) {
-    p <- p + ggspatial::annotation_scale(location = "bl", width_hint = 0.2, text_cex = 0.75)
-  }
-  if (isTRUE(north_arrow)) {
-    p <- p + ggspatial::annotation_north_arrow(
-      location = "tr",
-      which_north = "true",
-      style = ggspatial::north_arrow_fancy_orienteering
-    )
+    NULL
   }
 
   map_title <- title
-  if (is.null(map_title) && !is.null(species)) {
+  if (is.null(map_title) && !is.null(species) && length(species) == 1L) {
     map_title <- species
   }
 
-  caption_parts <- character(0)
-  if (!is.null(source_note) && nzchar(source_note)) caption_parts <- c(caption_parts, source_note)
-  if (isTRUE(show_crs_note)) caption_parts <- c(caption_parts, paste0("CRS: EPSG:", sf::st_crs(target_crs)$epsg))
-  caption_txt <- if (length(caption_parts) > 0L) paste(caption_parts, collapse = " | ") else NULL
-
-  p <- .apply_map_extent(
-    p = p,
+  p <- .build_map_plot(
     bg_obj = bg_obj,
+    grids = grids,
     bnd_geom = bnd_geom,
-    pts_sf = pts_sf,
-    cells_sf = cells_sf,
+    pts_sf = layers$pts_sf,
+    cells_sf = layers$cells_sf,
+    type = type,
+    category_col = category_col,
+    grid_10k = grid_10k,
+    grid_100k = grid_100k,
+    scale_bar = scale_bar,
+    north_arrow = north_arrow,
+    title = map_title,
+    caption = .build_caption(source_note, show_crs_note, target_crs),
     target_crs = target_crs,
     extent_mode = "common",
+    pad_m = 0,
     common_pad_m = common_pad_m
-  ) +
-    ggplot2::labs(title = map_title, caption = caption_txt, x = NULL, y = NULL) +
-    ggplot2::theme_minimal(base_size = 11) +
-    ggplot2::theme(
-      panel.grid = ggplot2::element_blank(),
-      plot.title = ggplot2::element_text(
-        face = "bold.italic",
-        hjust = 0.5,
-        size = 14,
-        margin = ggplot2::margin(t = 2, b = 14, unit = "pt")
-      ),
-      plot.caption = ggplot2::element_text(
-        size = 8,
-        colour = "#4B5563",
-        margin = ggplot2::margin(t = 10, b = 2, unit = "pt")
-      ),
-      plot.margin = ggplot2::margin(t = 12, r = 12, b = 12, l = 12, unit = "mm")
-    )
+  )
 
   saved_path <- .save_map_plot(
     plot_obj = p,
@@ -608,10 +820,15 @@ utm_map_csv <- function(file,
     overwrite = overwrite
   )
 
-  map_report <- res_csv$report
+  map_report <- dat$report
   map_report$plotted_rows <- nrow(valid_df)
   map_report$occupied_cells <- length(unique(valid_df$cell_id))
   map_report$map_type <- type
+  map_report$outside_poland_rows <- if (all(is.na(valid_df$in_poland))) {
+    NA_integer_
+  } else {
+    sum(!valid_df$in_poland, na.rm = TRUE)
+  }
 
   list(
     plot = p,
@@ -621,78 +838,28 @@ utm_map_csv <- function(file,
   )
 }
 
-# ---- Species & Batch Mapping Helpers -----------------------------------------
-
-.sanitize_slug <- function(x) {
-  s <- gsub("[^A-Za-z0-9]+", "_", trimws(as.character(x)))
-  s <- gsub("^_+|_+$", "", s)
-  if (!nzchar(s)) "unknown" else s
+.species_row <- function(species, status, n_total, n_valid, n_cells, output_file, error_message) {
+  data.frame(
+    species = species,
+    status = status,
+    total_records = n_total,
+    plotted_records = n_valid,
+    skipped_records = n_total - n_valid,
+    occupied_cells = n_cells,
+    output_file = output_file,
+    error_message = error_message,
+    stringsAsFactors = FALSE
+  )
 }
-
-.apply_map_extent <- function(p,
-                              bg_obj,
-                              bnd_geom,
-                              pts_sf,
-                              cells_sf,
-                              target_crs,
-                              extent_mode = c("common", "species"),
-                              pad_m = 50000,
-                              common_pad_m = 15000) {
-  extent_mode <- match.arg(extent_mode)
-
-  if (extent_mode == "common") {
-    if (!is.null(bnd_geom)) {
-      bb <- as.numeric(sf::st_bbox(sf::st_transform(bnd_geom, target_crs)))
-      if (!is.null(bg_obj)) {
-        bb <- c(
-          min(bb[1], bg_obj$bbox["xmin"]),
-          min(bb[2], bg_obj$bbox["ymin"]),
-          max(bb[3], bg_obj$bbox["xmax"]),
-          max(bb[4], bg_obj$bbox["ymax"])
-        )
-      }
-      return(p + ggplot2::coord_sf(
-        crs = sf::st_crs(target_crs),
-        datum = NA,
-        expand = FALSE,
-        xlim = c(bb[1] - common_pad_m, bb[3] + common_pad_m),
-        ylim = c(bb[2] - common_pad_m, bb[4] + common_pad_m)
-      ))
-    }
-    if (!is.null(bg_obj)) {
-      return(p + ggplot2::coord_sf(
-        crs = sf::st_crs(target_crs),
-        datum = NA,
-        expand = FALSE,
-        xlim = c(bg_obj$bbox["xmin"] - common_pad_m, bg_obj$bbox["xmax"] + common_pad_m),
-        ylim = c(bg_obj$bbox["ymin"] - common_pad_m, bg_obj$bbox["ymax"] + common_pad_m)
-      ))
-    }
-  }
-
-  # Species-fitted extent
-  src_obj <- if (nrow(pts_sf) > 0L) pts_sf else cells_sf
-  bb <- as.numeric(sf::st_bbox(src_obj))
-  if (length(bb) == 4L && all(is.finite(bb))) {
-    p + ggplot2::coord_sf(
-      crs = sf::st_crs(target_crs),
-      datum = NA,
-      xlim = c(bb[1] - pad_m, bb[3] + pad_m),
-      ylim = c(bb[2] - pad_m, bb[4] + pad_m)
-    )
-  } else {
-    p + ggplot2::coord_sf(crs = sf::st_crs(target_crs), datum = NA)
-  }
-}
-
-# ---- Public Species & Batch Mapping API --------------------------------------
 
 #' Generate separate distribution maps for each species in a CSV file
 #'
 #' Reads a CSV file once, validates coordinates and assigns 10 x 10 km UTM/MGRS
 #' cells, prepares the hypsometric GeoTIFF background once (if provided), and
 #' generates a map for each species in `species_col`. Continues if an individual
-#' species fails and writes a skipped-records/species report CSV.
+#' species fails (a warning is issued and the failure is listed in the summary)
+#' and writes a species report CSV. Colours for `category_col` are consistent
+#' across all species maps.
 #'
 #' @param file Path to the input CSV file.
 #' @param species_col Name of the column containing species names.
@@ -720,17 +887,19 @@ utm_map_csv <- function(file,
 #' @param output_dir Directory where map files and the report CSV will be saved.
 #' @param format Output image format: `"png"` (default) or `"pdf"`.
 #' @param width_cm Map width in centimeters. Default `20`.
-#' @param height_cm Map height in centimeters (`NULL` computes aspect-matched
-#'   height).
+#' @param height_cm Map height in centimeters. `NULL` (default) uses
+#'   `1.05 * width_cm`.
 #' @param dpi Resolution in DPI for PNG export. Default `300`.
 #' @param create_dir Logical. Create `output_dir` if missing? Default `TRUE`.
 #' @param overwrite Logical. Overwrite existing map files? Default `FALSE`.
-#' @param report_file Path for the skipped/summary report CSV. Defaults to
+#' @param report_file Path for the species report CSV. Defaults to
 #'   `file.path(output_dir, "utm_map_species_report.csv")` when `output_dir` is
 #'   provided.
 #'
-#' @return A list with elements `plots` (named list of `ggplot` objects),
-#'   `summary` (`data.frame` per species), and `report_file` (path or `NULL`).
+#' @return A list with elements `plots` (named list of `ggplot` objects; `NULL`
+#'   for species whose map failed), `summary` (`data.frame` with one row per
+#'   species, including `status` and `error_message`), and `report_file` (path
+#'   or `NULL`).
 #' @export
 utm_map_species <- function(file,
                             species_col = "species",
@@ -764,8 +933,8 @@ utm_map_species <- function(file,
   extent_mode <- match.arg(extent_mode)
   format <- match.arg(format)
 
-  res_csv <- utm_from_csv(file = file, lon = lon, lat = lat, boundary = boundary)
-  df <- res_csv$data
+  dat <- .read_map_data(file, lon, lat, boundary)
+  df <- dat$df
 
   if (!species_col %in% names(df)) {
     stop("Species column not found in CSV: '", species_col, "'.", call. = FALSE)
@@ -773,222 +942,83 @@ utm_map_species <- function(file,
   if (!is.null(category_col) && !category_col %in% names(df)) {
     stop("Category column not found in CSV: '", category_col, "'.", call. = FALSE)
   }
-
   if (!is.null(output_dir)) {
-    if (!dir.exists(output_dir)) {
-      if (isTRUE(create_dir)) {
-        dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
-      } else {
-        stop("Output directory does not exist: ", output_dir, ". Set `create_dir = TRUE` to create it.", call. = FALSE)
-      }
-    }
+    .ensure_dir(output_dir, create_dir)
   }
 
-  bg_obj <- NULL
-  if (!is.null(background)) {
-    bg_obj <- if (inherits(background, "utm_background")) {
-      background
-    } else {
-      utm_prepare_background(background, target_crs = target_crs)
-    }
-  }
+  bg_obj <- .resolve_background(background, target_crs)
+  .check_fill_conflict(bg_obj, type, category_col)
 
-  bnd_geom <- .resolve_boundary(boundary)
-  if (!is.null(bnd_geom)) {
-    bnd_geom <- sf::st_transform(bnd_geom, target_crs)
-  }
-
+  bnd_geom <- .resolve_boundary_for_map(boundary, target_crs)
   grids <- if (isTRUE(grid_10k) || isTRUE(grid_100k)) {
     .get_grids_for_map(bnd_geom = bnd_geom, target_crs = target_crs)
   } else {
     NULL
   }
 
-  sp_raw <- as.character(df[[species_col]])
-  sp_clean <- trimws(sp_raw)
+  # Category levels are fixed on the whole file so colours match across species.
+  df <- .prep_category(df, category_col)
+
+  sp_clean <- trimws(as.character(df[[species_col]]))
   sp_clean[is.na(sp_clean) | !nzchar(sp_clean)] <- NA_character_
 
   target_species <- if (!is.null(species)) {
-    unique(as.character(species))
+    unique(trimws(as.character(species)))
   } else {
     unique(stats::na.omit(sp_clean))
   }
-
   if (length(target_species) == 0L) {
     stop("No species found to generate maps.", call. = FALSE)
   }
+
+  slugs <- .unique_slugs(target_species)
+  caption_txt <- .build_caption(source_note, show_crs_note, target_crs)
 
   plots_list <- vector("list", length(target_species))
   names(plots_list) <- target_species
   summary_rows <- vector("list", length(target_species))
 
-  caption_parts <- character(0)
-  if (!is.null(source_note) && nzchar(source_note)) caption_parts <- c(caption_parts, source_note)
-  if (isTRUE(show_crs_note)) caption_parts <- c(caption_parts, paste0("CRS: EPSG:", sf::st_crs(target_crs)$epsg))
-  caption_txt <- if (length(caption_parts) > 0L) paste(caption_parts, collapse = " | ") else NULL
-
   for (i in seq_along(target_species)) {
     sp_name <- target_species[i]
     sub_all <- df[!is.na(sp_clean) & sp_clean == sp_name, , drop = FALSE]
+    sub_valid <- .valid_records(sub_all, lon, lat)
     n_total <- nrow(sub_all)
-    valid_mask <- !is.na(sub_all$cell_id) & !is.na(sub_all$utm_zone) &
-      is.finite(sub_all[[lon]]) & is.finite(sub_all[[lat]])
-    sub_valid <- sub_all[valid_mask, , drop = FALSE]
-    n_skipped <- n_total - nrow(sub_valid)
+    n_valid <- nrow(sub_valid)
+    n_cells <- length(unique(stats::na.omit(sub_valid$cell_id)))
 
     out_path <- if (!is.null(output_dir)) {
-      file.path(output_dir, paste0(.sanitize_slug(sp_name), ".", format))
+      file.path(output_dir, paste0(slugs[i], ".", format))
     } else {
       NULL
     }
 
     res_sp <- tryCatch(
       {
-        if (nrow(sub_valid) == 0L) {
+        if (n_valid == 0L) {
           stop("No valid georeferenced records for species '", sp_name, "'.", call. = FALSE)
         }
 
-        pts_sf <- sf::st_as_sf(sub_valid, coords = c(lon, lat), crs = 4326, remove = FALSE)
-        pts_sf <- sf::st_transform(pts_sf, target_crs)
+        layers <- .prepare_layers(sub_valid, lon, lat, category_col, target_crs)
 
-        cells_sf <- utm_centroid(unique(sub_valid$cell_id), return_sf = TRUE, target_crs = target_crs)
-        cells_sf <- cells_sf[cells_sf$valid, , drop = FALSE]
-
-        if (!is.null(category_col)) {
-          cell_cat <- stats::aggregate(
-            sub_valid[[category_col]],
-            by = list(cell_id = sub_valid$cell_id),
-            FUN = function(x) names(sort(table(x), decreasing = TRUE))[1]
-          )
-          names(cell_cat)[2] <- category_col
-          cells_sf <- merge(cells_sf, cell_cat, by = "cell_id", all.x = TRUE)
-        }
-
-        p <- ggplot2::ggplot()
-
-        if (!is.null(bg_obj)) {
-          if (identical(bg_obj$mode, "rgb")) {
-            p <- p + ggplot2::annotation_raster(
-              bg_obj$raster_rgb,
-              xmin = bg_obj$bbox["xmin"],
-              xmax = bg_obj$bbox["xmax"],
-              ymin = bg_obj$bbox["ymin"],
-              ymax = bg_obj$bbox["ymax"],
-              interpolate = TRUE
-            )
-          } else {
-            p <- p + ggplot2::geom_raster(
-              data = bg_obj$elev_df,
-              ggplot2::aes(x = .data$x, y = .data$y, fill = .data$elevation)
-            ) +
-              ggplot2::scale_fill_viridis_c(option = "G", name = "Elevation (m)")
-          }
-        }
-
-        if (isTRUE(grid_10k) && !is.null(grids) && nrow(grids$grid_10k) > 0L) {
-          p <- p + ggplot2::geom_sf(
-            data = grids$grid_10k,
-            fill = NA,
-            colour = "#1F2937",
-            linewidth = 0.05,
-            alpha = 0.16
-          )
-        }
-
-        if (isTRUE(grid_100k) && !is.null(grids) && nrow(grids$grid_100k) > 0L) {
-          p <- p + ggplot2::geom_sf(
-            data = grids$grid_100k,
-            fill = NA,
-            colour = "#111827",
-            linewidth = 0.28,
-            alpha = 0.70
-          )
-        }
-
-        if (!is.null(bnd_geom)) {
-          p <- p + ggplot2::geom_sf(data = bnd_geom, fill = NA, colour = "#111827", linewidth = 0.30)
-        }
-
-        if (type == "cells") {
-          if (!is.null(category_col)) {
-            p <- p + ggplot2::geom_sf(
-              data = cells_sf,
-              ggplot2::aes(fill = .data[[category_col]]),
-              colour = "#111827", alpha = 0.65, linewidth = 0.35
-            )
-          } else {
-            p <- p + ggplot2::geom_sf(
-              data = cells_sf,
-              fill = "#2C5F2D", colour = "#111827", alpha = 0.55, linewidth = 0.35
-            )
-          }
-        } else if (type == "centroids") {
-          cent_pts_sf <- suppressWarnings(sf::st_centroid(cells_sf))
-          if (!is.null(category_col)) {
-            p <- p + ggplot2::geom_sf(
-              data = cent_pts_sf,
-              ggplot2::aes(fill = .data[[category_col]]),
-              colour = "#111827", shape = 21, size = 2.4, stroke = 0.45
-            )
-          } else {
-            p <- p + ggplot2::geom_sf(
-              data = cent_pts_sf,
-              colour = "#111827", fill = "#C83228", shape = 21, size = 2.4, stroke = 0.45
-            )
-          }
-        } else {
-          if (!is.null(category_col)) {
-            p <- p + ggplot2::geom_sf(
-              data = pts_sf,
-              ggplot2::aes(colour = .data[[category_col]]),
-              size = 2.2, alpha = 0.9
-            )
-          } else {
-            p <- p + ggplot2::geom_sf(
-              data = pts_sf,
-              colour = "#111827", fill = "#C83228", shape = 21, size = 2.3, stroke = 0.45
-            )
-          }
-        }
-
-        if (isTRUE(scale_bar)) {
-          p <- p + ggspatial::annotation_scale(location = "bl", width_hint = 0.2, text_cex = 0.75)
-        }
-        if (isTRUE(north_arrow)) {
-          p <- p + ggspatial::annotation_north_arrow(
-            location = "tr", which_north = "true",
-            style = ggspatial::north_arrow_fancy_orienteering
-          )
-        }
-
-        p <- .apply_map_extent(
-          p = p,
+        p <- .build_map_plot(
           bg_obj = bg_obj,
+          grids = grids,
           bnd_geom = bnd_geom,
-          pts_sf = pts_sf,
-          cells_sf = cells_sf,
+          pts_sf = layers$pts_sf,
+          cells_sf = layers$cells_sf,
+          type = type,
+          category_col = category_col,
+          grid_10k = grid_10k,
+          grid_100k = grid_100k,
+          scale_bar = scale_bar,
+          north_arrow = north_arrow,
+          title = sp_name,
+          caption = caption_txt,
           target_crs = target_crs,
           extent_mode = extent_mode,
           pad_m = pad_m,
           common_pad_m = common_pad_m
-        ) +
-          ggplot2::labs(title = sp_name, caption = caption_txt, x = NULL, y = NULL) +
-          ggplot2::theme_minimal(base_size = 11) +
-          ggplot2::theme(
-            panel.grid = ggplot2::element_blank(),
-            plot.title = ggplot2::element_text(
-              face = "bold.italic",
-              hjust = 0.5,
-              size = 14,
-              margin = ggplot2::margin(t = 2, b = 14, unit = "pt")
-            ),
-            plot.caption = ggplot2::element_text(
-              size = 8,
-              colour = "#4B5563",
-              margin = ggplot2::margin(t = 10, b = 2, unit = "pt")
-            ),
-            plot.margin = ggplot2::margin(t = 12, r = 12, b = 12, l = 12, unit = "mm")
-          )
+        )
 
         saved_p <- .save_map_plot(
           plot_obj = p,
@@ -1000,55 +1030,62 @@ utm_map_species <- function(file,
           overwrite = overwrite
         )
 
-        plots_list[[i]] <- p
-        data.frame(
-          species = sp_name,
-          status = "ok",
-          total_records = n_total,
-          plotted_records = nrow(sub_valid),
-          skipped_records = n_skipped,
-          occupied_cells = length(unique(sub_valid$cell_id)),
-          output_file = if (is.null(saved_p)) NA_character_ else saved_p,
-          error_message = NA_character_,
-          stringsAsFactors = FALSE
+        list(
+          plot = p,
+          row = .species_row(
+            sp_name, "ok", n_total, n_valid, n_cells,
+            if (is.null(saved_p)) NA_character_ else saved_p,
+            NA_character_
+          )
         )
       },
       error = function(e) {
-        plots_list[[i]] <<- NULL
-        data.frame(
-          species = sp_name,
-          status = "error",
-          total_records = n_total,
-          plotted_records = nrow(sub_valid),
-          skipped_records = n_skipped,
-          occupied_cells = length(unique(stats::na.omit(sub_valid$cell_id))),
-          output_file = if (is.null(out_path)) NA_character_ else out_path,
-          error_message = conditionMessage(e),
-          stringsAsFactors = FALSE
+        list(
+          plot = NULL,
+          row = .species_row(
+            sp_name, "error", n_total, n_valid, n_cells,
+            if (is.null(out_path)) NA_character_ else out_path,
+            conditionMessage(e)
+          )
         )
       }
     )
 
-    summary_rows[[i]] <- res_sp
+    # `[i] <- list(NULL)` keeps the slot; `[[i]] <- NULL` would delete it.
+    plots_list[i] <- list(res_sp$plot)
+    summary_rows[[i]] <- res_sp$row
   }
 
   summary_df <- do.call(rbind, summary_rows)
   rownames(summary_df) <- NULL
 
-  if (!is.null(report_file)) {
-    out_r_dir <- dirname(report_file)
-    if (!dir.exists(out_r_dir) && isTRUE(create_dir)) {
-      dir.create(out_r_dir, recursive = TRUE, showWarnings = FALSE)
-    }
-    if (dir.exists(out_r_dir)) {
-      readr::write_csv(summary_df, report_file)
-    }
+  n_failed <- sum(summary_df$status == "error")
+  if (n_failed > 0L) {
+    warning(
+      n_failed, " of ", nrow(summary_df),
+      " species map(s) failed; see `$summary` (columns `status`, `error_message`).",
+      call. = FALSE
+    )
   }
+
+  .write_log(summary_df, report_file, create_dir)
 
   list(
     plots = plots_list,
     summary = summary_df,
     report_file = report_file
+  )
+}
+
+.batch_map_row <- function(file, status, n_maps, n_failed, output_target, error_message) {
+  data.frame(
+    file = file,
+    status = status,
+    n_maps = as.integer(n_maps),
+    n_failed = as.integer(n_failed),
+    output_target = output_target,
+    error_message = error_message,
+    stringsAsFactors = FALSE
   )
 }
 
@@ -1061,6 +1098,7 @@ utm_map_species <- function(file,
 #'
 #' @param input_dir Directory containing input `.csv` files.
 #' @param output_dir Directory where generated map files and log CSV are saved.
+#'   Must differ from `input_dir`.
 #' @param background Optional path to a local GeoTIFF file or `"utm_background"`
 #'   object.
 #' @param by_species Logical. If `FALSE` (default), produces one map per CSV
@@ -1071,7 +1109,8 @@ utm_map_species <- function(file,
 #' @param species_col Name of species column (used when `by_species = TRUE`).
 #' @param category_col Optional category column name.
 #' @param type Map display type: `"points"`, `"cells"`, or `"centroids"`.
-#' @param extent_mode Extent mode: `"common"` or `"species"`.
+#' @param extent_mode Extent mode: `"common"` or `"species"` (only used when
+#'   `by_species = TRUE`).
 #' @param pad_m Padding in meters when `extent_mode = "species"`. Default `50000`.
 #' @param common_pad_m Padding in meters around Poland/background when
 #'   `extent_mode = "common"`. Default `15000`.
@@ -1084,16 +1123,17 @@ utm_map_species <- function(file,
 #' @param target_crs EPSG code or `crs` object. Default `2180`.
 #' @param format Output format: `"png"` (default) or `"pdf"`.
 #' @param width_cm Map width in centimeters. Default `20`.
-#' @param height_cm Map height in centimeters (`NULL` computes aspect-matched
-#'   height).
+#' @param height_cm Map height in centimeters. `NULL` (default) uses
+#'   `1.05 * width_cm`.
 #' @param dpi Resolution in DPI for PNG export. Default `300`.
 #' @param create_dir Logical. Create `output_dir` if missing? Default `TRUE`.
 #' @param overwrite Logical. Overwrite existing output files? Default `FALSE`.
 #' @param log_file Path to batch log CSV. Defaults to
 #'   `file.path(output_dir, "utm_map_batch_log.csv")`.
 #'
-#' @return A `data.frame` summarizing processing status and output paths for
-#'   each input CSV file.
+#' @return A `data.frame` with one row per input CSV: `file`, `status`
+#'   (`"ok"`, `"partial"` when only some species maps failed, or `"error"`),
+#'   `n_maps`, `n_failed`, `output_target` and `error_message`.
 #' @export
 utm_map_batch <- function(input_dir,
                           output_dir,
@@ -1129,14 +1169,7 @@ utm_map_batch <- function(input_dir,
   if (!dir.exists(input_dir)) {
     stop("Input directory not found: ", input_dir, call. = FALSE)
   }
-
-  if (!dir.exists(output_dir)) {
-    if (isTRUE(create_dir)) {
-      dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
-    } else {
-      stop("Output directory does not exist: ", output_dir, ". Set `create_dir = TRUE` to create it.", call. = FALSE)
-    }
-  }
+  .ensure_dir(output_dir, create_dir)
 
   if (identical(
     normalizePath(input_dir, winslash = "/", mustWork = TRUE),
@@ -1148,27 +1181,18 @@ utm_map_batch <- function(input_dir,
   files <- list.files(input_dir, pattern = "\\.csv$", full.names = TRUE, ignore.case = TRUE)
   if (length(files) == 0L) {
     warning("No CSV files found in: ", input_dir, call. = FALSE)
-    return(data.frame(
-      file = character(0),
-      status = character(0),
-      n_maps = integer(0),
-      output_target = character(0),
-      error_message = character(0),
-      stringsAsFactors = FALSE
-    ))
+    return(.batch_map_row(character(0), character(0), integer(0), integer(0), character(0), character(0)))
   }
 
-  bg_obj <- NULL
-  if (!is.null(background)) {
-    bg_obj <- if (inherits(background, "utm_background")) {
-      background
-    } else {
-      utm_prepare_background(background, target_crs = target_crs)
-    }
-  }
+  bg_obj <- .resolve_background(background, target_crs)
+  .check_fill_conflict(bg_obj, type, category_col)
 
-  rows <- lapply(files, function(f) {
-    base <- .sanitize_slug(sub("\\.csv$", "", basename(f), ignore.case = TRUE))
+  stems <- sub("\\.csv$", "", basename(files), ignore.case = TRUE)
+  slugs <- .unique_slugs(stems)
+
+  rows <- lapply(seq_along(files), function(k) {
+    f <- files[k]
+    base <- slugs[k]
 
     tryCatch(
       {
@@ -1200,15 +1224,15 @@ utm_map_batch <- function(input_dir,
             create_dir = create_dir,
             overwrite = overwrite
           )
-          n_ok <- sum(res_sp$summary$status == "ok", na.rm = TRUE)
-          data.frame(
-            file = basename(f),
-            status = "ok",
-            n_maps = as.integer(n_ok),
-            output_target = sp_dir,
-            error_message = NA_character_,
-            stringsAsFactors = FALSE
-          )
+          n_ok <- sum(res_sp$summary$status == "ok")
+          n_fail <- sum(res_sp$summary$status == "error")
+          status <- if (n_fail == 0L) "ok" else if (n_ok == 0L) "error" else "partial"
+          msg <- if (n_fail > 0L) {
+            paste0(n_fail, " species map(s) failed; see the species report in ", sp_dir)
+          } else {
+            NA_character_
+          }
+          .batch_map_row(basename(f), status, n_ok, n_fail, sp_dir, msg)
         } else {
           out_map <- file.path(output_dir, paste0(base, ".", format))
           utm_map_csv(
@@ -1224,7 +1248,7 @@ utm_map_batch <- function(input_dir,
             common_pad_m = common_pad_m,
             scale_bar = scale_bar,
             north_arrow = north_arrow,
-            title = sub("\\.csv$", "", basename(f), ignore.case = TRUE),
+            title = stems[k],
             show_crs_note = show_crs_note,
             target_crs = target_crs,
             output = out_map,
@@ -1234,25 +1258,11 @@ utm_map_batch <- function(input_dir,
             create_dir = create_dir,
             overwrite = overwrite
           )
-          data.frame(
-            file = basename(f),
-            status = "ok",
-            n_maps = 1L,
-            output_target = out_map,
-            error_message = NA_character_,
-            stringsAsFactors = FALSE
-          )
+          .batch_map_row(basename(f), "ok", 1L, 0L, out_map, NA_character_)
         }
       },
       error = function(e) {
-        data.frame(
-          file = basename(f),
-          status = "error",
-          n_maps = 0L,
-          output_target = NA_character_,
-          error_message = conditionMessage(e),
-          stringsAsFactors = FALSE
-        )
+        .batch_map_row(basename(f), "error", 0L, 0L, NA_character_, conditionMessage(e))
       }
     )
   })
@@ -1260,15 +1270,7 @@ utm_map_batch <- function(input_dir,
   out_log <- do.call(rbind, rows)
   rownames(out_log) <- NULL
 
-  if (!is.null(log_file)) {
-    out_l_dir <- dirname(log_file)
-    if (!dir.exists(out_l_dir) && isTRUE(create_dir)) {
-      dir.create(out_l_dir, recursive = TRUE, showWarnings = FALSE)
-    }
-    if (dir.exists(out_l_dir)) {
-      readr::write_csv(out_log, log_file)
-    }
-  }
+  .write_log(out_log, log_file, create_dir)
 
   out_log
 }
@@ -1276,12 +1278,13 @@ utm_map_batch <- function(input_dir,
 #' Return path to the bundled hypsometric GeoTIFF background if present
 #'
 #' Looks for `extdata/podklad_hipso_2180.tif` inside the installed or source
-#' `utmPL10k` package. Returns `NULL` if no bundled raster is present.
+#' `utmPL10k` package. Returns `NULL` if no bundled raster is present (unlike
+#' [utm_default_boundary()], which raises an error).
 #'
 #' @return Character path to the GeoTIFF file or `NULL`.
 #' @export
 utm_default_background <- function() {
-  p <- system.file("extdata/podklad_hipso_2180.tif", package = "utmPL10k")
+  p <- system.file("extdata", "podklad_hipso_2180.tif", package = "utmPL10k")
   if (nzchar(p) && file.exists(p)) {
     return(p)
   }
