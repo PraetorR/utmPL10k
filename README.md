@@ -7,7 +7,7 @@
 
 ---
 
-## Polski
+## Polski (English bellow)
 
 Pakiet R do tworzenia map rozmieszczenia gatunków w Polsce w siatce **UTM 10×10 km** (z pogrubioną siatką **100×100 km**) w układzie **EPSG:2180 (ETRF2000-PL / CS92)**. Zawiera wbudowaną wygładzoną granicę Polski, przycięty podkład hipsometryczny oraz dwa przykładowe pliki danych (`GPS` i `UTM`).
 
